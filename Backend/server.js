@@ -6,7 +6,6 @@ const path = require("path");
 const helmet = require("helmet");
 const rateLimit = require("express-rate-limit");
 const mongoSanitize = require("express-mongo-sanitize");
-const xss = require("xss-clean");
 const hpp = require("hpp");
 const cookieParser = require("cookie-parser");
 
@@ -50,9 +49,6 @@ app.use(express.urlencoded({ extended: true, limit: "10kb" }));
 // Data sanitization against NoSQL query injection
 app.use(mongoSanitize());
 
-// Data sanitization against XSS
-app.use(xss());
-
 // Prevent HTTP Parameter Pollution
 app.use(hpp());
 
@@ -63,8 +59,17 @@ app.use("/uploads", express.static(path.join(__dirname, "uploads")));
 const PORT = process.env.PORT || 3001;
 const MONGO_URI = process.env.MONGO_URI;
 
-// ── Database Connection Middleware (For Serverless) ──
-app.use(async (req, res, next) => {
+// ── Health Check (Accessible even if DB is disconnected) ──
+app.get("/", (req, res) => {
+  const dbStatus = mongoose.connection.readyState === 1 ? "connected" : "disconnected";
+  res.json({
+    message: "Placement Portal API is running",
+    database: dbStatus,
+  });
+});
+
+// ── Database Connection Middleware (For Serverless & API routes) ──
+app.use("/api", async (req, res, next) => {
   if (!MONGO_URI) {
     console.error("❌ FATAL ERROR: MONGO_URI is not defined in environment variables!");
     return res.status(500).json({ message: "Server Configuration Error: Missing MONGO_URI" });
@@ -78,7 +83,10 @@ app.use(async (req, res, next) => {
       console.log("✅ MongoDB Connected (Serverless Middleware)");
     } catch (err) {
       console.error("❌ MongoDB Connection Error:", err.message);
-      return res.status(500).json({ message: "Database connection failed. Please check MongoDB IP Whitelist and MONGO_URI." });
+      return res.status(500).json({
+        message: "Database connection failed. Please check your MONGO_URI and MongoDB Atlas Network Access (IP Whitelist).",
+        error: err.message,
+      });
     }
   }
   next();
@@ -99,10 +107,6 @@ app.use("/api/companies", companyRoutes);
 app.use("/api/admin", adminRoutes);
 app.use("/api/notifications", notificationRoutes);
 
-app.get("/", (req, res) => {
-  res.json({ message: "Placement Portal API is running" });
-});
-
 // ── Global Error Handler ──
 app.use((err, req, res, next) => {
   console.error("Error:", err.message);
@@ -119,18 +123,44 @@ app.use((err, req, res, next) => {
 
 // Start server only if not running on Vercel
 if (!process.env.VERCEL) {
-  // Local DB connect
-  if (MONGO_URI) {
-    mongoose
-      .connect(MONGO_URI, { serverSelectionTimeoutMS: 5000 })
-      .then(() => console.log("✅ MongoDB Connected (Local)"))
-      .catch((err) => console.error("❌ MongoDB Connection Error:", err.message));
-  }
-  
+  // Start Express first — don't block on DB
   app.listen(PORT, () => {
     console.log(`🚀 Server running on http://localhost:${PORT}`);
   });
+
+  // Attempt DB connection in background (non-blocking)
+  if (MONGO_URI) {
+    (async () => {
+      try {
+        // Pre-check SRV DNS only for Atlas clusters (mongodb+srv://)
+        if (MONGO_URI.startsWith("mongodb+srv://")) {
+          const dns = require("dns");
+          const parsed = new URL(MONGO_URI.replace("mongodb+srv://", "https://"));
+          await new Promise((resolve, reject) => {
+            dns.resolveSrv(`_mongodb._tcp.${parsed.hostname}`, (err) => {
+              if (err) reject(new Error(`DNS lookup failed for ${parsed.hostname}: ${err.code}`));
+              else resolve();
+            });
+          });
+        }
+
+        await mongoose.connect(MONGO_URI, { serverSelectionTimeoutMS: 5000 });
+        console.log("✅ MongoDB Connected");
+      } catch (err) {
+        console.error("❌ MongoDB Connection Error:", err.message);
+        console.error("⚠️  Server is running but database is unavailable. API requests requiring DB will fail.");
+      }
+    })();
+  } else {
+    console.warn("⚠️  MONGO_URI not set. Server running without database.");
+  }
 }
 
 // Export the app for Vercel serverless function
 module.exports = app;
+
+// Gracefully handle unhandled promise rejections
+process.on("unhandledRejection", (err) => {
+  console.error("❌ UNHANDLED REJECTION:", err.message);
+  process.exit(1);
+});
